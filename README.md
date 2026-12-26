@@ -49,7 +49,7 @@ Call `http://localhost:8080/m/{public_key}/users`. Keep `management_token` priva
 - Anonymous resources expire after 24 hours.
 - Management requests (including the response body you configure) are limited to 64 KiB, and OpenAPI imports to 256 KiB.
 - `Clear-Site-Data`, `Set-Cookie`, and `Set-Cookie2` cannot be set as mock response headers.
-- Browsers on another origin are refused for `PUT`, `PATCH`, and `DELETE`.
+- Browsers on another origin can call mock runtime URLs with `PUT`, `PATCH`, and `DELETE`; the management API keeps its narrower cross-origin answer.
 - Delays are bounded to 10 seconds.
 - Process-local runtime rate limiting is enabled.
 - No user-provided code, scripting, proxying, accounts, billing, or AI exists.

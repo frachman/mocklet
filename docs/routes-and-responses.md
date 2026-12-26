@@ -46,5 +46,14 @@ Headers you set are added to the mock response, with these exceptions:
   content type are always set by the service and cannot be overridden. They are
   also present on `404`, `429`, and preflight answers under `/m/`.
 
+## Calling a mock from a browser
+
+A page on another origin can call a mock's runtime URL with any supported method
+(`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) and with custom request headers,
+including `X-Mocklet-Scenario`. The browser first sends a preflight `OPTIONS`
+request; Mocklet answers it for runtime URLs only. The management API does not
+change: calls to it from another origin still use the narrower `GET`, `POST`,
+and `OPTIONS` answer. See [Security baseline](security.md).
+
 Use `PUT` to update a route and `DELETE` to remove it. Management operations
 require the mock's management token.

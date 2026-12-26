@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -54,12 +55,94 @@ func isRuntimePath(path string) bool {
 	return path == "/m" || strings.HasPrefix(path, "/m/")
 }
 
+// Browsers on another origin may call a mock with any of the methods the service supports and with whatever headers the
+// code under test sends, because a mock stands in for somebody else's API. /m/ is public, canned and carries no
+// credentials, so its preflight answers are wider than /api/ (management), which keeps its fixed answer.
+const (
+	runtimeAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+	runtimeBaseHeaders  = "Content-Type, Authorization, Accept, X-Mocklet-Scenario"
+	runtimePreflightAge = "600"
+	maxRequestedHeaders = 32
+	maxRequestedBytes   = 1024
+)
+
+// isCORSRuntimePath decides which CORS answer a path gets. It uses the cleaned path, the same view the mux has, so a path
+// like /m/../api/v1/mocks/x cannot borrow the runtime answer for the management API.
+func isCORSRuntimePath(rawPath string) bool {
+	if !strings.HasPrefix(rawPath, "/") {
+		return false
+	}
+	return isRuntimePath(path.Clean(rawPath))
+}
+
+// requestedHeaders returns the header names of Access-Control-Request-Headers that are valid HTTP tokens, without
+// duplicates (ignoring case), in order. A request over the byte limit yields none; names beyond the count limit are dropped.
+func requestedHeaders(values []string) []string {
+	joined := strings.Join(values, ",")
+	if len(joined) > maxRequestedBytes {
+		return nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range strings.Split(joined, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" || !isHeaderToken(name) || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		names = append(names, name)
+		if len(names) == maxRequestedHeaders {
+			break
+		}
+	}
+	return names
+}
+
+func isHeaderToken(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// runtimeAllowHeaders is the fixed base list plus the requested names that are not already in it.
+func runtimeAllowHeaders(requested []string) string {
+	base := strings.Split(runtimeBaseHeaders, ", ")
+	known := map[string]bool{}
+	for _, name := range base {
+		known[strings.ToLower(name)] = true
+	}
+	list := runtimeBaseHeaders
+	for _, name := range requested {
+		if !known[strings.ToLower(name)] {
+			list += ", " + name
+		}
+	}
+	return list
+}
+
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The sandbox headers keep going by the raw path, as before.
 		if isRuntimePath(r.URL.Path) {
 			setSandboxHeaders(w.Header())
 		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions && isCORSRuntimePath(r.URL.Path) {
+			w.Header().Set("Access-Control-Allow-Methods", runtimeAllowMethods)
+			w.Header().Set("Access-Control-Allow-Headers", runtimeAllowHeaders(requestedHeaders(r.Header.Values("Access-Control-Request-Headers"))))
+			w.Header().Set("Access-Control-Max-Age", runtimePreflightAge)
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// Everything else, including the real responses from /m/, keeps today's headers.
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Management-Token, Authorization")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		if r.Method == http.MethodOptions {
