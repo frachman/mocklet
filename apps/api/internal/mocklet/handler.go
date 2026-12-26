@@ -1,6 +1,7 @@
 package mocklet
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -22,12 +25,13 @@ var methods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": t
 const maxEndpoints = 5
 
 type Handler struct {
-	repo    *Repository
-	limiter *rateLimiter
+	repo         *Repository
+	limiter      *rateLimiter
+	authenticate func(ctx context.Context, key, tokenHash string) (bool, error)
 }
 
 func NewHandler(repo *Repository) http.Handler {
-	h := &Handler{repo: repo, limiter: newRateLimiter(120, time.Minute)}
+	h := &Handler{repo: repo, limiter: newRateLimiter(120, time.Minute), authenticate: repo.Authenticate}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", h.health)
 	mux.HandleFunc("/readyz", h.ready)
@@ -40,9 +44,105 @@ func NewHandler(repo *Repository) http.Handler {
 	return cors(mux)
 }
 
+// setSandboxHeaders marks a response as inert content. Mock responses are attacker-controlled and share an origin
+// with the web app, so every response under /m/ must stay sandboxed and unsniffable.
+func setSandboxHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "sandbox")
+}
+
+func isRuntimePath(path string) bool {
+	return path == "/m" || strings.HasPrefix(path, "/m/")
+}
+
+// Browsers on another origin may call a mock with any of the methods the service supports and with whatever headers the
+// code under test sends, because a mock stands in for somebody else's API. /m/ is public, canned and carries no
+// credentials, so its preflight answers are wider than /api/ (management), which keeps its fixed answer.
+const (
+	runtimeAllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+	runtimeBaseHeaders  = "Content-Type, Authorization, Accept, X-Mocklet-Scenario"
+	runtimePreflightAge = "600"
+	maxRequestedHeaders = 32
+	maxRequestedBytes   = 1024
+)
+
+// isCORSRuntimePath decides which CORS answer a path gets. It uses the cleaned path, the same view the mux has, so a path
+// like /m/../api/v1/mocks/x cannot borrow the runtime answer for the management API.
+func isCORSRuntimePath(rawPath string) bool {
+	if !strings.HasPrefix(rawPath, "/") {
+		return false
+	}
+	return isRuntimePath(path.Clean(rawPath))
+}
+
+// requestedHeaders returns the header names of Access-Control-Request-Headers that are valid HTTP tokens, without
+// duplicates (ignoring case), in order. A request over the byte limit yields none; names beyond the count limit are dropped.
+func requestedHeaders(values []string) []string {
+	joined := strings.Join(values, ",")
+	if len(joined) > maxRequestedBytes {
+		return nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range strings.Split(joined, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" || !isHeaderToken(name) || seen[strings.ToLower(name)] {
+			continue
+		}
+		seen[strings.ToLower(name)] = true
+		names = append(names, name)
+		if len(names) == maxRequestedHeaders {
+			break
+		}
+	}
+	return names
+}
+
+func isHeaderToken(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// runtimeAllowHeaders is the fixed base list plus the requested names that are not already in it.
+func runtimeAllowHeaders(requested []string) string {
+	base := strings.Split(runtimeBaseHeaders, ", ")
+	known := map[string]bool{}
+	for _, name := range base {
+		known[strings.ToLower(name)] = true
+	}
+	list := runtimeBaseHeaders
+	for _, name := range requested {
+		if !known[strings.ToLower(name)] {
+			list += ", " + name
+		}
+	}
+	return list
+}
+
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The sandbox headers keep going by the raw path, as before.
+		if isRuntimePath(r.URL.Path) {
+			setSandboxHeaders(w.Header())
+		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions && isCORSRuntimePath(r.URL.Path) {
+			w.Header().Set("Access-Control-Allow-Methods", runtimeAllowMethods)
+			w.Header().Set("Access-Control-Allow-Headers", runtimeAllowHeaders(requestedHeaders(r.Header.Values("Access-Control-Request-Headers"))))
+			w.Header().Set("Access-Control-Max-Age", runtimePreflightAge)
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// Everything else, including the real responses from /m/, keeps today's headers.
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Management-Token, Authorization")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		if r.Method == http.MethodOptions {
@@ -208,8 +308,14 @@ func (h *Handler) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := parts[3]
-	ok, err := h.repo.Authenticate(r.Context(), key, hashToken(tokenFromRequest(r)))
-	if err != nil || !ok {
+	ok, err := h.authenticate(r.Context(), key, hashToken(tokenFromRequest(r)))
+	if err != nil {
+		// The query is SELECT EXISTS, so an error is a database failure, not a bad credential.
+		log.Printf("authenticate failed: %v", err)
+		http.Error(w, "service unavailable", http.StatusInternalServerError)
+		return
+	}
+	if !ok {
 		http.Error(w, "unauthorized", 401)
 		return
 	}
@@ -381,6 +487,7 @@ func (h *Handler) endpointItem(w http.ResponseWriter, r *http.Request, key, endp
 }
 
 func (h *Handler) runtime(w http.ResponseWriter, r *http.Request) {
+	setSandboxHeaders(w.Header())
 	_ = h.repo.IncrementUsage(r.Context(), "runtime_requests")
 	if !h.limiter.Allow(clientIP(r)) {
 		_ = h.repo.IncrementUsage(r.Context(), "rate_limited_requests")
@@ -422,11 +529,20 @@ func (h *Handler) runtime(w http.ResponseWriter, r *http.Request) {
 	if response.DelayMS > 0 {
 		time.Sleep(time.Duration(response.DelayMS) * time.Millisecond)
 	}
+	writeRuntimeResponse(w, response)
+}
+
+// writeRuntimeResponse writes a mock response. The sandbox headers and Content-Type are the last writes after the
+// author headers, so an author cannot override or duplicate them (Header.Set canonicalizes the key and replaces).
+func writeRuntimeResponse(w http.ResponseWriter, response Scenario) {
 	for k, v := range response.Headers {
+		// Rows stored before a header was forbidden are still in the database, so check again when writing.
+		if forbiddenResponseHeader(k) {
+			continue
+		}
 		w.Header().Set(k, v)
 	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox")
+	setSandboxHeaders(w.Header())
 	if response.ContentType != "" {
 		w.Header().Set("Content-Type", response.ContentType)
 	}
@@ -559,12 +675,31 @@ func validateScenario(in *scenarioRequest) error {
 	in.StatusCode, in.ContentType, in.DelayMS = endpoint.StatusCode, endpoint.ContentType, endpoint.DelayMS
 	return nil
 }
+
+// forbiddenResponseHeaders are headers an author must never set on a mock response. Mock responses are served from
+// the same origin as the web app, so a header that clears or writes that origin's storage or cookies would reach the
+// stored management token: Clear-Site-Data wipes storage and cookies, Set-Cookie and Set-Cookie2 write cookies.
+// The other names are ones the service itself owns (framing and connection).
+// Headers that do not touch storage or cookies (Location, Refresh, Strict-Transport-Security, ...) are not listed.
+var forbiddenResponseHeaders = map[string]bool{
+	"clear-site-data":   true,
+	"set-cookie":        true,
+	"set-cookie2":       true,
+	"content-length":    true,
+	"transfer-encoding": true,
+	"connection":        true,
+}
+
+// forbiddenResponseHeader matches ignoring letter case and surrounding white space.
+func forbiddenResponseHeader(name string) bool {
+	return forbiddenResponseHeaders[strings.ToLower(strings.TrimSpace(name))]
+}
+
 func validHeader(name, value string) bool {
 	if strings.TrimSpace(name) == "" || strings.ContainsAny(name, "\r\n") || strings.ContainsAny(value, "\r\n") {
 		return false
 	}
-	lower := strings.ToLower(name)
-	return lower != "set-cookie" && lower != "content-length" && lower != "transfer-encoding" && lower != "connection"
+	return !forbiddenResponseHeader(name)
 }
 func writeRepositoryError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrNotFound) {
