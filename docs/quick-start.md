@@ -30,5 +30,10 @@ Use the returned public key as the base URL:
 curl 'https://mocklet.mikrolyt.com/m/PUBLIC_KEY/checkout/session'
 ```
 
+In the web app the result card shows the same values with copy buttons: the
+runtime URL, the management token, an example `curl` command, and each route
+URL. The token is shown once and is also saved in this browser's local storage
+(see [Management token](management-token.md)).
+
 Change or add routes through the authenticated management API, then repeat the
 client request against the same runtime URL.
