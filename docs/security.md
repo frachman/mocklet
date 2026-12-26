@@ -8,4 +8,8 @@ Anonymous landing-view telemetry requires the exact JSON sentinel `{"source":"la
 
 Scenario names are data values only. They select stored deterministic responses and cannot execute code, expressions, templates, or outbound requests. Unknown scenario names fall back to the endpoint default response.
 
-The initial browser API surface allows credential-free CORS (`Access-Control-Allow-Origin: *`); management authorization remains an explicit token header and is not cookie-based.
+The initial browser API surface allows credential-free CORS (`Access-Control-Allow-Origin: *`) for `GET`, `POST`, and `OPTIONS`, with the `Content-Type`, `X-Management-Token`, and `Authorization` request headers; management authorization remains an explicit token header and is not cookie-based. A browser page on another origin is therefore refused for `PUT`, `PATCH`, and `DELETE`, and for requests that send the `X-Mocklet-Scenario` header. Use the `?__scenario=` query parameter from such pages. Calls from `curl`, servers, and the Mocklet web app itself are not affected.
+
+Mock response headers cannot include `Clear-Site-Data`, `Set-Cookie`, or `Set-Cookie2`, and the sandbox headers on `/m/` responses cannot be overridden (see [Routes and responses](routes-and-responses.md)). The Mocklet web app stores the active management token in the browser's local storage; see [Management token](management-token.md).
+
+For management calls, `401` means the token is missing or wrong, and `500` means the service could not check it (for example a database failure).
