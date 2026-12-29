@@ -425,8 +425,9 @@ test.describe("page level", () => {
     expect(style.color).toBe(parent);
   });
 
-  test("links: Open source in the footer", async ({ page }) => {
+  test("links: Docs in the header, Open source in the footer", async ({ page }) => {
     await open(page);
+    await expect(page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Docs" })).toHaveAttribute("href", "https://docs.mikrolyt.com/mocklet");
     await expect(page.locator("footer").getByRole("link", { name: "Open source" })).toHaveAttribute("href", "https://github.com/frachman/mocklet");
   });
 

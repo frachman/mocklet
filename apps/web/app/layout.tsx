@@ -1,10 +1,9 @@
 import './globals.css';
 import type { ReactNode } from 'react';
 import type { Metadata } from 'next';
-import { Inter, Space_Grotesk } from 'next/font/google';
+import localFont from 'next/font/local';
 
-const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' });
-const spaceGrotesk = Space_Grotesk({ subsets: ['latin'], variable: '--font-space-grotesk', display: 'swap' });
+const brandFont = localFont({ src: './fonts/mikrolyt-sans-variable.woff2', variable: '--font-mikrolyt-sans', display: 'swap', weight: '200 800' });
 
 export const metadata: Metadata = {
   title: 'Mocklet by Mikrolyt — Build and test APIs before the backend is ready',
@@ -24,5 +23,5 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
-  return <html lang="en" className={`${inter.variable} ${spaceGrotesk.variable}`}><body>{children}</body></html>;
+  return <html lang="en" className={brandFont.variable}><body>{children}</body></html>;
 }
