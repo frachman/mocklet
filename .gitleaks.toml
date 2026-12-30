@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Sequential placeholder mock key used as a test constant (not a credential)"
+regexes = [
+  '''0123456789abcdef01234567'''
+]
